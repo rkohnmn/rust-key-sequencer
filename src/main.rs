@@ -5,9 +5,10 @@ use enigo::{Button, Direction, Enigo, Key, Keyboard, Mouse, Settings};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::Read;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
-    Arc, Mutex,
+    Arc, Mutex, MutexGuard,
 };
 use std::thread;
 use std::time::Duration;
@@ -550,9 +551,15 @@ impl HeldInputs {
     }
     fn release_all(&mut self, enigo: &mut Enigo) -> bool {
         let mut success = true;
+        let mut still_held = Vec::new();
         while let Some(input) = self.pressed.pop() {
-            success &= input.send(enigo, Direction::Release);
+            if input.send(enigo, Direction::Release) {
+                continue;
+            }
+            success = false;
+            still_held.push(input);
         }
+        self.pressed = still_held;
         success
     }
 }
@@ -571,6 +578,14 @@ fn sleep_cancellable(mut millis: u64, stop: &AtomicBool) -> bool {
 
 const MAX_PRESET_BYTES: u64 = 1024 * 1024;
 const MAX_PRESET_STEPS: usize = 1000;
+const MAX_EXTRA_KEYS: usize = 8;
+
+fn lock_mutex<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 fn validate_steps(steps: &[SequenceStep]) -> Result<(), &'static str> {
     if steps.len() > MAX_PRESET_STEPS {
         return Err("preset exceeds 1000 steps");
@@ -579,11 +594,18 @@ fn validate_steps(steps: &[SequenceStep]) -> Result<(), &'static str> {
         if step.hold_ms > 60_000 || step.delay_after_ms > 300_000 {
             return Err("preset duration exceeds UI limits");
         }
-        if step.extra_keys.len() > 8 {
+        if step.extra_keys.len() > MAX_EXTRA_KEYS {
             return Err("too many companion keys");
         }
     }
     Ok(())
+}
+
+struct ClearRunningOnDrop(Arc<AtomicBool>);
+impl Drop for ClearRunningOnDrop {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
 }
 fn load_preset_file(path: &std::path::Path) -> Result<Vec<SequenceStep>, String> {
     let file = fs::File::open(path).map_err(|err| format!("Failed to open preset: {err}"))?;
@@ -735,7 +757,7 @@ impl KeySequencerApp {
                     delay_after_ms: 250,
                     enabled: true,
                 }];
-                *self.status_text.lock().unwrap() =
+                *lock_mutex(&self.status_text) =
                     "Loaded 'Ctrl + Enter' shortcut preset.".to_string();
             }
             "ctrl_c_ctrl_v" => {
@@ -769,7 +791,7 @@ impl KeySequencerApp {
                         enabled: true,
                     },
                 ];
-                *self.status_text.lock().unwrap() =
+                *lock_mutex(&self.status_text) =
                     "Loaded 'Ctrl+C / Ctrl+V' Copy-Paste preset.".to_string();
             }
             "alt_tab" => {
@@ -787,7 +809,7 @@ impl KeySequencerApp {
                     delay_after_ms: 500,
                     enabled: true,
                 }];
-                *self.status_text.lock().unwrap() =
+                *lock_mutex(&self.status_text) =
                     "Loaded 'Alt + Tab' window switch preset.".to_string();
             }
             "rapid_fire" => {
@@ -800,7 +822,7 @@ impl KeySequencerApp {
                     delay_after_ms: 40,
                     enabled: true,
                 }];
-                *self.status_text.lock().unwrap() = "Loaded 'Rapid Fire Click' preset.".to_string();
+                *lock_mutex(&self.status_text) = "Loaded 'Rapid Fire Click' preset.".to_string();
             }
             "wasd_loop" => {
                 self.steps = vec![
@@ -841,8 +863,7 @@ impl KeySequencerApp {
                         enabled: true,
                     },
                 ];
-                *self.status_text.lock().unwrap() =
-                    "Loaded 'WASD Movement Loop' preset.".to_string();
+                *lock_mutex(&self.status_text) = "Loaded 'WASD Movement Loop' preset.".to_string();
             }
             "jump_attack" => {
                 self.steps = vec![
@@ -865,7 +886,7 @@ impl KeySequencerApp {
                         enabled: true,
                     },
                 ];
-                *self.status_text.lock().unwrap() = "Loaded 'Jump & Attack' preset.".to_string();
+                *lock_mutex(&self.status_text) = "Loaded 'Jump & Attack' preset.".to_string();
             }
             "hold_right_click" => {
                 self.steps = vec![
@@ -888,7 +909,7 @@ impl KeySequencerApp {
                         enabled: true,
                     },
                 ];
-                *self.status_text.lock().unwrap() =
+                *lock_mutex(&self.status_text) =
                     "Loaded 'Hold Right Click (2s)' preset.".to_string();
             }
             _ => {}
@@ -901,12 +922,12 @@ impl KeySequencerApp {
         }
         if let Some(worker) = self.worker.take() {
             if worker.join().is_err() {
-                *self.status_text.lock().unwrap() = "Failed: prior macro worker panicked".into();
+                *lock_mutex(&self.status_text) = "Failed: prior macro worker panicked".into();
                 return;
             }
         }
         if let Err(reason) = validate_steps(&self.steps) {
-            *self.status_text.lock().unwrap() = format!("Failed: {reason}");
+            *lock_mutex(&self.status_text) = format!("Failed: {reason}");
             return;
         }
         let active_steps: Vec<(usize, SequenceStep)> = self
@@ -917,7 +938,7 @@ impl KeySequencerApp {
             .filter(|(_, step)| step.enabled)
             .collect();
         if active_steps.is_empty() {
-            *self.status_text.lock().unwrap() =
+            *lock_mutex(&self.status_text) =
                 "No enabled steps to run! Enable at least one step.".into();
             return;
         }
@@ -931,72 +952,98 @@ impl KeySequencerApp {
         let repeat_count = self.repeat_count;
         let infinite = self.infinite_loop;
         self.worker = Some(thread::spawn(move || {
-            for sec in (1..=countdown).rev() {
-                if stop.load(Ordering::Acquire) {
-                    break;
+            let _running_guard = ClearRunningOnDrop(Arc::clone(&running));
+            let worker_status = Arc::clone(&status);
+            let worker_current = Arc::clone(&current);
+            let outcome = catch_unwind(AssertUnwindSafe(|| {
+                for sec in (1..=countdown).rev() {
+                    if stop.load(Ordering::Acquire) {
+                        break;
+                    }
+                    *lock_mutex(&status) =
+                        format!("Starting in {}s... (Switch to your target window)", sec);
+                    if !sleep_cancellable(1000, &stop) {
+                        break;
+                    }
                 }
-                *status.lock().unwrap() =
-                    format!("Starting in {}s... (Switch to your target window)", sec);
-                if !sleep_cancellable(1000, &stop) {
-                    break;
-                }
-            }
-            let mut failed = false;
-            let mut held = HeldInputs::default();
-            if !stop.load(Ordering::Acquire) {
-                match Enigo::new(&Settings::default()) {
-                    Ok(mut enigo) => {
-                        let mut cycle = 0u32;
-                        'macro_loop: while !stop.load(Ordering::Acquire)
-                            && (infinite || cycle < repeat_count)
-                        {
-                            cycle = cycle.saturating_add(1);
-                            for (idx, step) in &active_steps {
-                                if stop.load(Ordering::Acquire) {
-                                    break 'macro_loop;
+                let mut failed = false;
+                if !stop.load(Ordering::Acquire) {
+                    match Enigo::new(&Settings::default()) {
+                        Ok(mut enigo) => {
+                            let mut held = HeldInputs::default();
+                            let loop_result = catch_unwind(AssertUnwindSafe(|| {
+                                let mut cycle = 0u32;
+                                let mut loop_failed = false;
+                                'macro_loop: while !stop.load(Ordering::Acquire)
+                                    && (infinite || cycle < repeat_count)
+                                {
+                                    cycle = cycle.saturating_add(1);
+                                    for (idx, step) in &active_steps {
+                                        if stop.load(Ordering::Acquire) {
+                                            break 'macro_loop;
+                                        }
+                                        *lock_mutex(&current) = Some(*idx);
+                                        let loop_name = if infinite {
+                                            format!("Cycle {} (Infinite)", cycle)
+                                        } else {
+                                            format!("Cycle {}/{}", cycle, repeat_count)
+                                        };
+                                        *lock_mutex(&status) = format!(
+                                            "{} • Step #{}: {} ({})",
+                                            loop_name,
+                                            idx + 1,
+                                            step.display_label(),
+                                            step.mode.label()
+                                        );
+                                        if !step.execute(&mut enigo, &mut held, &stop) {
+                                            if !stop.load(Ordering::Acquire) {
+                                                loop_failed = true;
+                                                *lock_mutex(&status) = format!(
+                                                    "Failed: could not send input for step #{}",
+                                                    idx + 1
+                                                );
+                                            }
+                                            break 'macro_loop;
+                                        }
+                                        if !sleep_cancellable(step.delay_after_ms, &stop) {
+                                            break 'macro_loop;
+                                        }
+                                    }
                                 }
-                                *current.lock().unwrap() = Some(*idx);
-                                let loop_name = if infinite {
-                                    format!("Cycle {} (Infinite)", cycle)
-                                } else {
-                                    format!("Cycle {}/{}", cycle, repeat_count)
-                                };
-                                *status.lock().unwrap() = format!(
-                                    "{} • Step #{}: {} ({})",
-                                    loop_name,
-                                    idx + 1,
-                                    step.display_label(),
-                                    step.mode.label()
-                                );
-                                if !step.execute(&mut enigo, &mut held, &stop) {
-                                    failed = !stop.load(Ordering::Acquire);
-                                    break 'macro_loop;
-                                }
-                                if !sleep_cancellable(step.delay_after_ms, &stop) {
-                                    break 'macro_loop;
+                                loop_failed
+                            }));
+                            match loop_result {
+                                Ok(loop_failed) => failed |= loop_failed,
+                                Err(_) => {
+                                    failed = true;
+                                    *lock_mutex(&status) = "Failed: macro worker panicked".into();
                                 }
                             }
+                            if !held.release_all(&mut enigo) {
+                                failed = true;
+                                *lock_mutex(&status) =
+                                    "Failed: could not release all synthetic keys".into();
+                            }
                         }
-                        if !held.release_all(&mut enigo) {
+                        Err(err) => {
                             failed = true;
-                            *status.lock().unwrap() =
-                                "Failed: could not release all synthetic keys".into();
+                            *lock_mutex(&status) =
+                                format!("Failed to initialize input engine: {err:?}");
                         }
-                    }
-                    Err(err) => {
-                        failed = true;
-                        *status.lock().unwrap() =
-                            format!("Failed to initialize input engine: {err:?}");
                     }
                 }
-            }
-            *current.lock().unwrap() = None;
-            if !failed {
-                *status.lock().unwrap() = if stop.load(Ordering::Acquire) {
-                    "Sequence stopped by user.".into()
-                } else {
-                    "Sequence completed successfully.".into()
-                };
+                *lock_mutex(&current) = None;
+                if !failed {
+                    *lock_mutex(&status) = if stop.load(Ordering::Acquire) {
+                        "Sequence stopped by user.".into()
+                    } else {
+                        "Sequence completed successfully.".into()
+                    };
+                }
+            }));
+            if outcome.is_err() {
+                *lock_mutex(&worker_status) = "Failed: macro worker panicked".into();
+                *lock_mutex(&worker_current) = None;
             }
             // Disable Start until the previous worker has completed cleanup.
             running.store(false, Ordering::Release);
@@ -1333,8 +1380,7 @@ impl eframe::App for KeySequencerApp {
                             .clicked()
                         {
                             self.steps.clear();
-                            *self.status_text.lock().unwrap() =
-                                "Cleared sequence queue.".to_string();
+                            *lock_mutex(&self.status_text) = "Cleared sequence queue.".to_string();
                         }
 
                         // Save button
@@ -1351,7 +1397,7 @@ impl eframe::App for KeySequencerApp {
                                 match serde_json::to_string_pretty(&self.steps) {
                                     Ok(json) => match fs::write(&path, json) {
                                         Ok(_) => {
-                                            *self.status_text.lock().unwrap() = format!(
+                                            *lock_mutex(&self.status_text) = format!(
                                                 "Saved {} steps to {}",
                                                 self.steps.len(),
                                                 path.file_name()
@@ -1360,12 +1406,12 @@ impl eframe::App for KeySequencerApp {
                                             );
                                         }
                                         Err(err) => {
-                                            *self.status_text.lock().unwrap() =
+                                            *lock_mutex(&self.status_text) =
                                                 format!("Failed to save file: {}", err);
                                         }
                                     },
                                     Err(err) => {
-                                        *self.status_text.lock().unwrap() =
+                                        *lock_mutex(&self.status_text) =
                                             format!("Failed to serialize preset: {}", err);
                                     }
                                 }
@@ -1385,14 +1431,14 @@ impl eframe::App for KeySequencerApp {
                                 match load_preset_file(&path) {
                                     Ok(loaded) => {
                                         self.steps = loaded;
-                                        *self.status_text.lock().unwrap() = format!(
+                                        *lock_mutex(&self.status_text) = format!(
                                             "Loaded {} steps from {}",
                                             self.steps.len(),
                                             path.file_name().unwrap_or_default().to_string_lossy()
                                         );
                                     }
                                     Err(err) => {
-                                        *self.status_text.lock().unwrap() = err;
+                                        *lock_mutex(&self.status_text) = err;
                                     }
                                 }
                             }
@@ -1478,7 +1524,10 @@ impl eframe::App for KeySequencerApp {
 
                     ui.separator();
 
-                    ui.checkbox(&mut self.infinite_loop, "🔁 Infinite Loop");
+                    ui.add_enabled(
+                        !running,
+                        egui::Checkbox::new(&mut self.infinite_loop, "🔁 Infinite Loop"),
+                    );
                     if !self.infinite_loop {
                         ui.label(egui::RichText::new("Repeat Cycles:").strong());
                         ui.add_enabled(
@@ -1532,7 +1581,7 @@ impl eframe::App for KeySequencerApp {
                 ui.add_space(2.0);
 
                 // Status row
-                let status = self.status_text.lock().unwrap().clone();
+                let status = lock_mutex(&self.status_text).clone();
                 ui.horizontal(|ui| {
                     let (dot_color, status_icon) = if running {
                         if status.starts_with("Starting") {
@@ -1624,7 +1673,9 @@ impl eframe::App for KeySequencerApp {
                                 .width(70.0)
                                 .show_ui(ui, |ui| {
                                     for btn in ActionButton::all() {
-                                        if ui.selectable_label(false, btn.label()).clicked() {
+                                        if ui.selectable_label(false, btn.label()).clicked()
+                                            && self.selected_extra_keys.len() < MAX_EXTRA_KEYS
+                                        {
                                             self.selected_extra_keys.push(*btn);
                                         }
                                     }
@@ -1734,15 +1785,23 @@ impl eframe::App for KeySequencerApp {
                         .rounding(egui::Rounding::same(6.0));
 
                         if ui.add_enabled(!running, add_btn).clicked() {
-                            self.steps.push(SequenceStep {
-                                button: self.selected_button,
-                                modifiers: self.selected_modifiers,
-                                extra_keys: self.selected_extra_keys.clone(),
-                                mode: self.selected_mode,
-                                hold_ms: self.new_hold_ms,
-                                delay_after_ms: self.new_delay_ms,
-                                enabled: true,
-                            });
+                            if self.steps.len() >= MAX_PRESET_STEPS {
+                                *lock_mutex(&self.status_text) =
+                                    "Failed: preset exceeds 1000 steps".into();
+                            } else if self.selected_extra_keys.len() > MAX_EXTRA_KEYS {
+                                *lock_mutex(&self.status_text) =
+                                    "Failed: too many companion keys".into();
+                            } else {
+                                self.steps.push(SequenceStep {
+                                    button: self.selected_button,
+                                    modifiers: self.selected_modifiers,
+                                    extra_keys: self.selected_extra_keys.clone(),
+                                    mode: self.selected_mode,
+                                    hold_ms: self.new_hold_ms,
+                                    delay_after_ms: self.new_delay_ms,
+                                    enabled: true,
+                                });
+                            }
                         }
                     });
                 });
@@ -1789,7 +1848,7 @@ impl eframe::App for KeySequencerApp {
             });
             ui.separator();
 
-            let active_idx = *self.current_step_idx.lock().unwrap();
+            let active_idx = *lock_mutex(&self.current_step_idx);
             let mut move_up: Option<usize> = None;
             let mut move_down: Option<usize> = None;
             let mut remove_idx: Option<usize> = None;
@@ -2126,6 +2185,7 @@ impl eframe::App for KeySequencerApp {
                                                     if ui
                                                         .selectable_label(false, btn.label())
                                                         .clicked()
+                                                        && step.extra_keys.len() < MAX_EXTRA_KEYS
                                                     {
                                                         step.extra_keys.push(*btn);
                                                     }
@@ -2146,8 +2206,12 @@ impl eframe::App for KeySequencerApp {
                 self.steps.swap(i, i + 1);
             }
             if let Some(i) = duplicate_idx {
-                let copy = self.steps[i].clone();
-                self.steps.insert(i + 1, copy);
+                if self.steps.len() >= MAX_PRESET_STEPS {
+                    *lock_mutex(&self.status_text) = "Failed: preset exceeds 1000 steps".into();
+                } else {
+                    let copy = self.steps[i].clone();
+                    self.steps.insert(i + 1, copy);
+                }
             }
             if let Some(i) = remove_idx {
                 self.steps.remove(i);
@@ -2259,6 +2323,46 @@ mod tests {
         app.steps[0].hold_ms = 50;
         app.steps[0].delay_after_ms = 300_001;
         assert!(validate_steps(&app.steps).is_err());
+    }
+
+    #[test]
+    fn extra_key_and_step_count_limits_are_enforced() {
+        let mut step = KeySequencerApp::default().steps[0].clone();
+        step.extra_keys = vec![ActionButton::A; MAX_EXTRA_KEYS];
+        assert!(validate_steps(std::slice::from_ref(&step)).is_ok());
+        step.extra_keys.push(ActionButton::B);
+        assert_eq!(
+            validate_steps(std::slice::from_ref(&step)).unwrap_err(),
+            "too many companion keys"
+        );
+
+        let step = KeySequencerApp::default().steps[0].clone();
+        let steps = vec![step; MAX_PRESET_STEPS + 1];
+        assert_eq!(
+            validate_steps(&steps).unwrap_err(),
+            "preset exceeds 1000 steps"
+        );
+    }
+
+    #[test]
+    fn sample_sequence_json_loads_legacy_steps() {
+        let steps = load_preset_file(std::path::Path::new("sample_sequence.json"))
+            .expect("sample_sequence.json should load");
+        assert_eq!(steps.len(), 3);
+        assert_eq!(steps[0].button, ActionButton::W);
+        assert!(steps[0].modifiers.is_empty());
+        assert!(steps[0].extra_keys.is_empty());
+        assert_eq!(steps[2].button, ActionButton::MouseLeft);
+    }
+
+    #[test]
+    fn load_preset_file_rejects_too_many_companion_keys() {
+        let path = std::env::temp_dir().join("keytape_too_many_companion_keys.json");
+        let json = r#"[{"button":"A","extra_keys":["B","C","D","E","F","G","H","I","J"],"mode":"Click","hold_ms":10,"delay_after_ms":10,"enabled":true}]"#;
+        fs::write(&path, json).unwrap();
+        let err = load_preset_file(&path).unwrap_err();
+        let _ = fs::remove_file(&path);
+        assert!(err.contains("too many companion keys"));
     }
 
     #[test]
